@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import BufferedInputFile, Message
 
@@ -16,7 +17,9 @@ from .tz import (
     NotAProduct,
     apply_defaults,
     docx_to_text,
+    WebReels,
     download_gdoc,
+    find_references,
     gdoc_ids,
     render,
 )
@@ -25,12 +28,13 @@ log = logging.getLogger(__name__)
 router = Router()
 generator = Generator(config.llm_base_url, config.llm_api_key, config.llm_model, config.llm_project)
 store = ExampleStore(config.examples_dir)
+web = WebReels(config.browser_dir, config.ref_headless, config.ref_slow_mo, config.ref_browser_channel)
 
 HELP = """Напишите, для какого товара нужно ТЗ, например:
 <code>ТЗ по выпрямителю</code>
 <code>нужно ТЗ на фен Cosmolex, 3 насадки, ионизация, промокод HAIR10</code>
 
-Чем больше деталей о товаре, тем точнее тезисы. Ссылки на референсы можно добавить в то же сообщение.
+Чем больше деталей о товаре, тем точнее тезисы. Референсы бот подбирает сам, рилсы ищет в Instagram через браузер. Свои ссылки на рилсы можно добавить в то же сообщение, тогда бот использует только их.
 
 База примеров: пришлите готовые ТЗ файлами .docx или ссылками на Google Документы (с доступом по ссылке). Бот будет писать новые ТЗ в их стиле.
 /examples - список примеров, /delete 3 - удалить пример №3 (неактуальные примеры ТЗ важно удалять)
@@ -176,11 +180,29 @@ async def process_later(message: Message, uid: int):
         return
 
     status = await message.answer("Пишу ТЗ..")
+
+    async def progress(t: str):
+        try:
+            await status.edit_text(t)
+        except TelegramBadRequest:
+            pass
+
     try:
         examples = store.pick(text, config.examples_per_request)
         tz = apply_defaults(await generator.generate(text, examples), config.default_brand)
+        caption = ""
+        if not tz.references and config.ref_search:
+            try:
+                refs = await find_references(
+                    web, generator, tz, progress, config.ref_min_views, config.ref_count, config.ref_tail,
+                )
+                tz.references = refs.urls
+                caption = refs.summary()
+            except Exception:
+                log.exception("references failed")
+                caption = "Референсы не добавились из-за ошибки, подробности в логе."
         data = await asyncio.to_thread(render, tz)
-        await message.answer_document(BufferedInputFile(data, filename=make_filename(tz)))
+        await message.answer_document(BufferedInputFile(data, filename=make_filename(tz)), caption=caption or None)
         await status.delete()
     except NotAProduct:
         await status.edit_text("Не понял, для какого товара нужно ТЗ. Пример: <code>ТЗ по выпрямителю</code>")

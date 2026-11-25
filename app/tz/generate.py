@@ -1,10 +1,13 @@
 import json
+import logging
 import re
 
 from openai import AsyncOpenAI
 
 from .examples import Example
 from .model import TZ
+
+log = logging.getLogger(__name__)
 
 URL = re.compile(r"https?://\S+")
 JSON_BLOCK = re.compile(r"\{.*\}", re.S)
@@ -16,6 +19,9 @@ SYSTEM = """Ты маркетолог бренда и пишешь технич�
 {
   "brand": "бренд, если он есть в запросе, иначе пустая строка",
   "product": "название товара в именительном падеже, с большой буквы",
+  "references_queries": ["2-3 коротких поисковых запроса для поиска рилсов-референсов"],
+  "references_keywords": ["3-6 слов, которыми блогеры называют этот товар в подписях к роликам"],
+  "references_tags": ["2-3 хештега без решетки для поиска рилсов-референсов"],
   "theses_intro": "указание блогеру от бренда: легенда подачи и что обязательно проговорить, 2-3 предложения",
   "theses": ["5-7 коротких тезисов, каждый одной строкой, без точки в конце"]
 }
@@ -34,6 +40,9 @@ SYSTEM = """Ты маркетолог бренда и пишешь технич�
 - Если в запросе есть детали о товаре (особенности, цена, промокод), обязательно используй их.
 - Не придумывай конкретные цифры, технологии и характеристики, которых нет в запросе или в примерах.
 - Самое важное в 1-2 местах выдели так: ==текст==.
+- references_queries - то, что человек вбил бы в поиск Instagram, чтобы найти живые ролики с таким товаром: товар и тип ролика, например "триммер женский обзор", "распаковка триммер". Без названия бренда и без слова "реклама".
+- references_keywords - разные названия товара, которые блогеры пишут в подписях: основное название, народные названия, синонимы, например для выпрямителя "выпрямитель", "утюжок", "стайлер", "выпрямитель для волос". Только слова про сам товар, без общих слов вроде "обзор" и "рекомендую".
+- references_tags - популярные хештеги по товару на русском, одним словом без пробелов, например "триммер", "женскийтриммер".
 - Если запрос вообще не про товар, верни {"product": ""}."""
 
 STYLE_HINT = """Ниже реальные ТЗ бренда. Пиши новое ТЗ в их стиле: такой же длины, теми же простыми формулировками, с такой же подачей.
@@ -53,6 +62,16 @@ DETECT = """Тебе прислали техническое задание дл
 Верни только JSON: {"product": "название товара в именительном падеже, 1-3 слова"}"""
 
 
+REF_PICK = """Бренд готовит ТЗ блогеру на рекламу товара "{product}". Рилс-референс показывает блогеру, как можно подать этот товар.
+Поисковые запросы: {query}
+Тезисы ТЗ, о которых блогер будет говорить в ролике:
+{theses}
+
+Кандидаты из поиска Instagram будут ниже списком.
+
+Выбери не больше {k} номеров. Подходит только ролик, где сам товар "{product}" в центре внимания: обзор, распаковка, тест, показ в деле, и где подпись по смыслу совпадает с тезисами ТЗ (о том же товаре и о том же, что блогер должен показать). Не подходят ролики про другие товары, про аксессуары и насадки, про уход и косметику, юмор, а также подборки и списки из нескольких разных товаров, в том числе когда фен только один из пунктов списка артикулов, и ролики, где товар упомянут вскользь, и ролики, у которых в подписи только хештеги или пара слов без описания. Лучше выбрать меньше, чем взять неподходящий, и если подходящих нет, верни пустой список. Отсортируй по релевантности.
+Верни только JSON: {{"picked": [номера через запятую]}}"""
+
 GREETING = re.compile(
     r"^\s*(всем\s+привет|привет|приветик|здравствуите|здравствуи|добрыи\s+(день|вечер|утро)|хеи|друзья|девочки|ребята|дорогие\s+\w+)"
     r"(\s+(друзья|девочки|ребята|всем|все|мои\s+\w+|дорогие\s+\w+))?"
@@ -61,8 +80,20 @@ GREETING = re.compile(
 )
 
 
+REQUEST_FILLER = re.compile(
+    r"^(?:\s*(?:пожалуйста|пожалуиста|плиз|давай(?:те)?|можно|нужно|нужен|нужна|надо|хочу|хотим|прошу|сделай(?:те)?|"
+    r"составь(?:те)?|напиши(?:те)?|создай(?:те)?|подготовь(?:те)?|мне|нам|ты|бы|ну|а|и|так|еще|ещё)\b[\s,.!:-]*)+",
+    re.I,
+)
+
+
 class NotAProduct(Exception):
     pass
+
+
+def clean_request(text: str) -> str:
+    cleaned = REQUEST_FILLER.sub("", text.strip()).strip()
+    return cleaned or text.strip()
 
 
 def strip_greeting(text: str) -> str:
@@ -78,6 +109,22 @@ def strip_greeting(text: str) -> str:
 
 def clean_thesis(text: str) -> str:
     return strip_greeting(str(text).strip().lstrip("-•* ").rstrip(". "))
+
+
+def clean_list(value, limit: int) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    result = []
+    for item in value or []:
+        text = re.sub(r"\s+", " ", str(item).replace("#", " ")).strip()
+        if text and text.lower() not in (r.lower() for r in result):
+            result.append(text)
+    return result[:limit]
+
+
+def clean_tags(value) -> list[str]:
+    tags = [re.sub(r"[^\w]", "", t.lower()) for t in clean_list(value, 6)]
+    return [t for t in dict.fromkeys(tags) if 2 <= len(t) <= 30][:3]
 
 
 def build_prompt(text: str, examples: list[Example]) -> str:
@@ -104,8 +151,16 @@ class Generator:
         content = resp.choices[0].message.content or ""
         match = JSON_BLOCK.search(content)
         if not match:
+            log.warning("llm answer without json: %r", content[:500])
             raise ValueError(f"no json in answer: {content[:200]}")
-        return json.loads(match.group(0))
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            log.warning("llm answer with broken json: %r", content[:800])
+            raise
+        if not isinstance(data, dict):
+            raise ValueError("json is not an object")
+        return data
 
     async def _ask_twice(self, system: str, text: str, max_tokens: int = 1500) -> dict:
         try:
@@ -120,18 +175,46 @@ class Generator:
             return "Без названия"
         return str(data.get("product") or "").strip() or "Без названия"
 
-    async def generate(self, text: str, examples: list[Example] | None = None) -> TZ:
-        data = await self._ask_twice(SYSTEM, build_prompt(text, examples or []))
+    async def pick_refs(
+        self, product: str, query: str, candidates: list[str], k: int, theses: list[str] | None = None,
+    ) -> list[int] | None:
+        try:
+            points = "\n".join(f"- {t}" for t in (theses or [])[:7]) or "-"
+            text = REF_PICK.format(product=product, query=query, k=k, theses=points) + "\n\n" + "\n".join(candidates)
+            data = await self._ask_twice("Ты помогаешь подобрать рилсы-референсы для ТЗ блогеру.", text, max_tokens=150)
+        except Exception:
+            log.warning("pick_refs failed", exc_info=True)
+            return None
+        result = []
+        for value in data.get("picked") or []:
+            if isinstance(value, int) and 1 <= value <= len(candidates) and value - 1 not in result:
+                result.append(value - 1)
+        return result
 
-        product = str(data.get("product") or "").strip()
-        theses = [clean_thesis(t) for t in data.get("theses") or []]
-        theses = [t for t in theses if t]
+    async def generate(self, text: str, examples: list[Example] | None = None) -> TZ:
+        request = clean_request(text)
+        data: dict = {}
+        product = ""
+        theses: list[str] = []
+        for attempt in range(2):
+            data = await self._ask_twice(SYSTEM, build_prompt(request, examples or []))
+            product = str(data.get("product") or "").strip()
+            raw = data.get("theses") or []
+            if isinstance(raw, str):
+                raw = [raw]
+            theses = [t for t in (clean_thesis(t) for t in raw if isinstance(t, (str, int, float))) if t]
+            if product and theses:
+                break
+            log.warning("llm gave no product or theses (attempt %d): %r", attempt + 1, data)
         if not product or not theses:
             raise NotAProduct()
 
         return TZ(
             brand=str(data.get("brand") or "").strip(),
             product=product,
+            references_queries=clean_list(data.get("references_queries"), 3),
+            references_keywords=clean_list(data.get("references_keywords"), 6),
+            references_tags=clean_tags(data.get("references_tags")),
             theses_intro=strip_greeting(str(data.get("theses_intro") or "").strip()),
             theses=theses,
             references=URL.findall(text),

@@ -19,6 +19,7 @@ DARK = RGBColor(0x1A, 0x1A, 0x1A)
 
 NUM_DECIMAL = 1
 NUM_BULLET = 2
+NUM_THESES = 3
 
 MARKUP = re.compile(r"(\*\*.+?\*\*|==.+?==)")
 FONT_ATTRS = ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia")
@@ -83,6 +84,16 @@ def _list_item(par, num_id, mark_font=LIGHT, mark_size=24):
     ppr.append(rpr)
 
 
+def _theses_numbering(doc):
+    numbering = doc.part.numbering_part.element
+    num = _el("w:num", numId=NUM_THESES)
+    num.append(_el("w:abstractNumId", val=1))
+    override = _el("w:lvlOverride", ilvl=0)
+    override.append(_el("w:startOverride", val=1))
+    num.append(override)
+    numbering.append(num)
+
+
 def _hyperlink(par, url):
     r_id = par.part.relate_to(url, RT.HYPERLINK, is_external=True)
 
@@ -138,9 +149,10 @@ def render(tz: TZ) -> bytes:
             p.runs[-1].add_break()
             _rich(p, tz.theses_intro)
             p.runs[-1].add_break()
+        _theses_numbering(doc)
         for item in tz.theses:
             p = doc.add_paragraph()
-            _list_item(p, NUM_BULLET, mark_font=REG, mark_size=None)
+            _list_item(p, NUM_THESES, mark_font=REG, mark_size=None)
             _rich(p, item, name=REG, size=None, color=None)
         doc.add_paragraph()
 
