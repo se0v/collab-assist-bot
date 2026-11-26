@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 import re
 import urllib.parse
@@ -86,23 +87,10 @@ def looks_like_list(reel: Reel) -> bool:
 def build_pool(
     reels: list[Reel], min_views: int, topic: list[str], need: int, theses: list[str] | None = None,
 ) -> list[Reel]:
-    usable = [
-        r for r in reels
-        if r.video is not False and views_ok(r, min_views) and not looks_like_list(r) and has_substance(r)
-    ]
+    usable = [r for r in reels if r.video is not False and views_ok(r, min_views)]
     points = thesis_stems(theses or [])
-    exact = [r for r in usable if mentions(text_of(r), topic)]
-    exact.sort(key=lambda r: (overlap(r, points), r.views), reverse=True)
-    rest = [r for r in usable if r not in exact and r.caption]
-    ordered = exact + (rest if len(exact) < need else [])
-    per_author: dict[str, int] = {}
-    pool = []
-    for r in ordered:
-        if r.author and per_author.get(r.author, 0) >= 2:
-            continue
-        per_author[r.author] = per_author.get(r.author, 0) + 1
-        pool.append(r)
-    return pool[:POOL_SIZE]
+    usable.sort(key=lambda r: (mentions(text_of(r), topic), overlap(r, points), r.views), reverse=True)
+    return usable[:POOL_SIZE]
 
 
 def log_stats(reels: list[Reel], pool: list[Reel], min_views: int, topic: list[str]):
@@ -116,67 +104,105 @@ def log_stats(reels: list[Reel], pool: list[Reel], min_views: int, topic: list[s
     log.info("references: слова темы: %s", ", ".join(topic))
 
 
-async def collect_candidates(session, tz: TZ, need: int, min_views: int, progress) -> list[Reel]:
-    topic = stems(tz)
-    queries = tz.references_queries[:3] or [tz.product]
-    pages = [(f"Ищу рилсы: «{q}»..", f"{session.base}/explore/search/keyword/?q={urllib.parse.quote(q)}") for q in queries]
-    tags = list(dict.fromkeys(tz.references_tags[:3] + [tz.product.replace(" ", "").lower()]))
-    pages += [(f"Смотрю хештег #{t}..", f"{session.base}/explore/tags/{urllib.parse.quote(t)}/") for t in tags[:2]]
-
-    def ready() -> bool:
-        exact = [r for r in session.found.values() if r.video is not False and mentions(text_of(r), topic)]
-        return len(exact) >= need * 2
-
+async def collect_candidates(session, tz: TZ, generator: Generator, progress):
+    plan = await generator.reference_plan(tz.product)
+    queries = list(dict.fromkeys([tz.product] + [q for q in plan.get("queries", []) if isinstance(q, str) and q.strip()]))[:7]
+    tags = [t for t in plan.get("tags", []) if isinstance(t, str) and re.fullmatch(r"[\w]+", t)][:2]
+    pages = [(q, f"{session.base}/explore/search/keyword/?q={urllib.parse.quote(q)}") for q in queries]
+    pages += [(f"#{t}", f"{session.base}/explore/tags/{urllib.parse.quote(t)}/") for t in tags]
+    log.info("references: точный план для %s: %s", tz.product, [q for q, _ in pages])
     for title, url in pages:
-        await progress(title)
+        before = set(session.found)
+        await progress(f"Ищу рилсы: {title}..")
         await session.collect(url, SCROLLS)
-        if ready():
-            break
-
-    await progress("Читаю подписи рилсов..")
-    unchecked = [r for r in session.found.values() if r.video is not False and not r.caption]
-    unchecked.sort(key=lambda r: not mentions(text_of(r), topic))
-    for reel in unchecked[:MAX_CAPTION_READS]:
-        await session.read_caption(reel)
-    return list(session.found.values())
+        yield [r for code, r in session.found.items() if code not in before]
 
 
 async def find_references(
     web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True,
 ) -> Refs:
     refs = Refs()
-    reels: list[Reel] = []
+    approved = []
+    use_vision = os.getenv("REF_USE_VISION", "0").strip().lower() in {"1", "true", "yes", "on"}
+    log.info("references: mode=%s", "vision" if use_vision else "caption_only")
     try:
         async with web.lock:
             async with web.open() as session:
-                reels = await collect_candidates(session, tz, count, min_views, progress)
+                seen = set()
+                async for batch in collect_candidates(session, tz, generator, progress):
+                    if len(approved) >= count or len(seen) >= 45:
+                        break
+                    pool = [r for r in batch if r.video is not False and r.code not in seen]
+                    pool.sort(key=lambda r: (views_ok(r, min_views), bool(r.caption or r.hint), r.views), reverse=True)
+                    attempts_before = len(seen)
+                    for offset in range(0, len(pool), 20):
+                        if len(seen) - attempts_before >= 6 or len(seen) >= 45 or len(approved) >= count:
+                            break
+                        group = pool[offset:offset+20]
+                        rejected = await generator.screen_captions(tz.product, group)
+                        log.info("references: предварительно исключены %s", sorted(rejected))
+                        for reel in group:
+                            if reel.code in rejected or reel.code in seen:
+                                continue
+                            if len(seen) >= 45 or len(seen) - attempts_before >= 6 or len(approved) >= count:
+                                break
+                            seen.add(reel.code)
+                            i = len(seen)
+                            await progress(f"Проверяю {'кадры' if use_vision else 'описание'} рилса {i}/45..")
+                            try:
+                                if use_vision:
+                                    frames = await session.capture_frames(reel)
+                                    if len(frames) != 3:
+                                        log.warning("references: %s insufficient frames", reel.code)
+                                        continue
+                                    log.info("references: %s sending frames to vision", reel.code)
+                                    verdict = await generator.assess_reel(tz.product, reel.caption, frames)
+                                else:
+                                    if not reel.caption:
+                                        await session.read_caption(reel)
+                                    if not reel.caption.strip():
+                                        continue
+                                    # Ignore handles, hashtags and URLs when checking for Russian text.
+                                    plain = TAGS_AND_URLS.sub(" ", reel.caption)
+                                    if not re.search(r"[А-Яа-яЁё]{2,}", plain):
+                                        continue
+                                    verdict = await generator.assess_caption_only(tz.product, reel.caption)
+                                quality = verdict.get("quality")
+                                log.info("references: %s views=%s likes=%s verdict=%s", reel.code, reel.views, reel.likes, verdict)
+                                if verdict.get("relevant") is not True or type(quality) not in (int, float) or not 6 <= quality <= 10:
+                                    continue
+                                # Unknown engagement is neutral, not a rejection.
+                                metrics = []
+                                if reel.views:
+                                    metrics.append(min(reel.views / max(min_views * 5, 1), 1))
+                                if reel.likes is not None:
+                                    metrics.append(min(reel.likes / 300, 1))
+                                    if reel.views:
+                                        metrics.append(min(reel.likes / reel.views / .02, 1))
+                                score = .75 * quality / 10 + .25 * (sum(metrics) / len(metrics) if metrics else .5)
+                                if reel.author and sum(r.author == reel.author for _, r in approved) >= 2:
+                                    continue
+                                approved.append((score, reel))
+                            except WebLoginRequired:
+                                raise
+                            except Exception:
+                                log.warning("references: failed to verify %s", reel.code, exc_info=True)
     except WebLoginRequired:
         refs.notes.append("Браузер не вошел в Instagram: выполните python -m app.tz.web login.")
-        return refs
     except WebUnavailable as e:
         refs.notes.append(f"Браузер не запустился ({e}).")
-        return refs
     except Exception:
         log.exception("references browser failed")
         refs.notes.append("Поиск в браузере упал, подробности в логе.")
-
-    topic = stems(tz)
-    pool = build_pool(reels, min_views, topic, count, tz.theses)
-    log_stats(reels, pool, min_views, topic)
-    if not pool:
-        if reels:
-            refs.notes.append("Рилсы нашлись, но подходящих по подписи нет.")
-        return refs
-
-    lines = [
-        f"{i}. @{r.author or '?'} - {(r.caption or r.hint)[:350]} (просмотров: {r.views or 'неизвестно'})"
-        for i, r in enumerate(pool, start=1)
-    ]
-    for line in lines:
-        log.info("references: кандидат %s", line)
-    order = await generator.pick_refs(tz.product, ", ".join(tz.references_queries or [tz.product]), lines, count, tz.theses)
-    log.info("references: LLM выбрал номера %s", "не сработал" if order is None else order)
-    picked = pool[:count] if order is None else [pool[i] for i in order][:count]
     rng = random.Random()
-    refs.urls = [decorated_url(r.code, rng) if tail else clean_url(r.code) for r in picked]
+    authors = {}
+    for _, reel in sorted(approved, key=lambda item: item[0], reverse=True):
+        if len(refs.urls) >= count:
+            break
+        if reel.author and authors.get(reel.author, 0) >= 2:
+            continue
+        authors[reel.author] = authors.get(reel.author, 0) + 1
+        refs.urls.append(decorated_url(reel.code, rng) if tail else clean_url(reel.code))
+    if not refs.urls:
+        refs.notes.append("Нет роликов, подтвержденных анализом кадров; проверьте лог." if use_vision else "Нет роликов, подтвержденных по описанию; проверьте лог.")
     return refs

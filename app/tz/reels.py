@@ -16,6 +16,7 @@ class Reel:
     caption: str = ""
     video: bool | None = None
     hint: str = ""
+    likes: int | None = None
 
     @property
     def url(self) -> str:
@@ -61,6 +62,13 @@ def media_author(node: dict) -> str:
     return ""
 
 
+def media_likes(node: dict) -> int | None:
+    for value in (node.get("like_count"), (node.get("edge_liked_by") or {}).get("count"), (node.get("edge_media_preview_like") or {}).get("count")):
+        if isinstance(value, int) and value >= 0:
+            return value
+    return None
+
+
 def collect_media(node, found: dict[str, Reel]):
     if isinstance(node, dict):
         code = media_code(node)
@@ -71,6 +79,7 @@ def collect_media(node, found: dict[str, Reel]):
                 author=media_author(node),
                 caption=media_caption(node),
                 video=True,
+                likes=media_likes(node),
             ))
         for value in node.values():
             collect_media(value, found)

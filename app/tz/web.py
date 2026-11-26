@@ -56,6 +56,7 @@ class Session:
         self.found: dict[str, Reel] = {}
         self.reading = ""
         self.shots = 0
+        self.caption_reads = set()
         page.on("response", self._on_response)
 
     def _add(self, reels: dict[str, Reel]) -> int:
@@ -67,6 +68,8 @@ class Session:
             else:
                 old = self.found[code]
                 old.views = old.views or reel.views
+                if old.likes is None:
+                    old.likes = reel.likes
                 old.author = old.author or reel.author
                 old.caption = old.caption or reel.caption
                 old.hint = old.hint or reel.hint
@@ -144,6 +147,7 @@ class Session:
             log.warning("screenshot failed", exc_info=True)
 
     async def read_caption(self, reel: Reel):
+        self.caption_reads.add(reel.code)
         log.info("Браузер: читаю подпись рилса %s", reel.code)
         self.reading = reel.code
         try:
@@ -197,6 +201,56 @@ class Session:
             if not reel.caption and self.shots < 2:
                 self.shots += 1
                 await self.snapshot(f"{self.base}/reel/{reel.code}/")
+        finally:
+            self.reading = ""
+
+
+    async def capture_frames(self, reel: Reel) -> list[bytes]:
+        # Read only the requested reel, not adjacent feed videos.
+        if reel.code not in REEL_URL.findall(self.page.url):
+            if reel.code not in self.caption_reads:
+                await self.read_caption(reel)
+            else:
+                await self.page.goto(f"{self.base}/reel/{reel.code}/", wait_until="domcontentloaded", timeout=45000)
+                await self._check_login()
+        self.reading = reel.code
+        try:
+            if reel.code not in REEL_URL.findall(self.page.url):
+                raise RuntimeError(f"unexpected reel URL: {self.page.url}")
+            await self.page.locator("video:visible").first.wait_for(timeout=12000)
+            videos = self.page.locator("video:visible")
+            # Select the dominant visible video, not preloaded adjacent reels.
+            candidates = []
+            for i in range(await videos.count()):
+                item = videos.nth(i)
+                area = await item.evaluate("v => { const r=v.getBoundingClientRect(); return Math.max(0,Math.min(r.right,innerWidth)-Math.max(r.left,0))*Math.max(0,Math.min(r.bottom,innerHeight)-Math.max(r.top,0)); }")
+                if area > 0:
+                    candidates.append((area, i))
+            candidates.sort(reverse=True)
+            if not candidates or (len(candidates)>1 and candidates[1][0] >= candidates[0][0]*.8):
+                raise RuntimeError(f"ambiguous visible videos: {candidates}")
+            video = videos.nth(candidates[0][1])
+            await video.evaluate("v => v.pause()")
+            for _ in range(20):
+                if await video.evaluate("v => v.readyState >= 2 && Number.isFinite(v.duration) && v.duration > 0"):
+                    break
+                await self.page.wait_for_timeout(500)
+            else:
+                raise RuntimeError("video metadata not ready")
+            frames = []
+            for fraction in (.15, .5, .85):
+                await video.evaluate("""(v, fraction) => new Promise((resolve, reject) => {
+                    const target = v.duration * fraction;
+                    const timer = setTimeout(() => reject(Error('seek timeout')), 8000);
+                    const done = () => { clearTimeout(timer); resolve(); };
+                    if (Math.abs(v.currentTime - target) < .05 && v.readyState >= 2) return done();
+                    v.addEventListener('seeked', done, {once: true});
+                    v.currentTime = target;
+                })""", fraction)
+                await self.page.wait_for_timeout(300)
+                frames.append(await video.screenshot(type="jpeg", quality=70, timeout=5000))
+            log.info("Браузер: %s получено кадров: %d", reel.code, len(frames))
+            return frames
         finally:
             self.reading = ""
 

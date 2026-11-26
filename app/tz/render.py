@@ -19,7 +19,6 @@ DARK = RGBColor(0x1A, 0x1A, 0x1A)
 
 NUM_DECIMAL = 1
 NUM_BULLET = 2
-NUM_THESES = 3
 
 MARKUP = re.compile(r"(\*\*.+?\*\*|==.+?==)")
 FONT_ATTRS = ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia")
@@ -84,14 +83,16 @@ def _list_item(par, num_id, mark_font=LIGHT, mark_size=24):
     ppr.append(rpr)
 
 
-def _theses_numbering(doc):
-    numbering = doc.part.numbering_part.element
-    num = _el("w:num", numId=NUM_THESES)
-    num.append(_el("w:abstractNumId", val=1))
-    override = _el("w:lvlOverride", ilvl=0)
-    override.append(_el("w:startOverride", val=1))
-    num.append(override)
-    numbering.append(num)
+def _thesis_item(par, number):
+    # Explicit labels: Word cannot continue the conditions list here.
+    ppr = par._p.get_or_add_pPr()
+    numpr = ppr.get_or_add_numPr()
+    numpr.get_or_add_numId().val = 0
+    fmt = par.paragraph_format
+    fmt.left_indent = Pt(36)
+    fmt.first_line_indent = Pt(-18)
+    fmt.tab_stops.add_tab_stop(Pt(36))
+    _font(par.add_run(f"{number}.\t"), REG)
 
 
 def _hyperlink(par, url):
@@ -149,10 +150,9 @@ def render(tz: TZ) -> bytes:
             p.runs[-1].add_break()
             _rich(p, tz.theses_intro)
             p.runs[-1].add_break()
-        _theses_numbering(doc)
-        for item in tz.theses:
+        for number, item in enumerate(tz.theses, start=1):
             p = doc.add_paragraph()
-            _list_item(p, NUM_THESES, mark_font=REG, mark_size=None)
+            _thesis_item(p, number)
             _rich(p, item, name=REG, size=None, color=None)
         doc.add_paragraph()
 
