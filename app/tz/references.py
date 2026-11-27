@@ -119,10 +119,12 @@ async def collect_candidates(session, tz: TZ, generator: Generator, progress):
 
 
 async def find_references(
-    web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True,
+    web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True, *, excluded_codes: set[str] | None = None, feedback: str = "",
 ) -> Refs:
     refs = Refs()
     approved = []
+    target = tz.product + ("\nДополнительные критерии отбора: " + feedback if feedback else "")
+    excluded_codes = excluded_codes or set()
     use_vision = os.getenv("REF_USE_VISION", "0").strip().lower() in {"1", "true", "yes", "on"}
     log.info("references: mode=%s", "vision" if use_vision else "caption_only")
     try:
@@ -132,14 +134,14 @@ async def find_references(
                 async for batch in collect_candidates(session, tz, generator, progress):
                     if len(approved) >= count or len(seen) >= 45:
                         break
-                    pool = [r for r in batch if r.video is not False and r.code not in seen]
+                    pool = [r for r in batch if r.video is not False and r.code not in seen and r.code not in excluded_codes]
                     pool.sort(key=lambda r: (views_ok(r, min_views), bool(r.caption or r.hint), r.views), reverse=True)
                     attempts_before = len(seen)
                     for offset in range(0, len(pool), 20):
                         if len(seen) - attempts_before >= 6 or len(seen) >= 45 or len(approved) >= count:
                             break
                         group = pool[offset:offset+20]
-                        rejected = await generator.screen_captions(tz.product, group)
+                        rejected = await generator.screen_captions(target, group)
                         log.info("references: предварительно исключены %s", sorted(rejected))
                         for reel in group:
                             if reel.code in rejected or reel.code in seen:
@@ -156,7 +158,7 @@ async def find_references(
                                         log.warning("references: %s insufficient frames", reel.code)
                                         continue
                                     log.info("references: %s sending frames to vision", reel.code)
-                                    verdict = await generator.assess_reel(tz.product, reel.caption, frames)
+                                    verdict = await generator.assess_reel(target, reel.caption, frames)
                                 else:
                                     if not reel.caption:
                                         await session.read_caption(reel)
@@ -166,7 +168,7 @@ async def find_references(
                                     plain = TAGS_AND_URLS.sub(" ", reel.caption)
                                     if not re.search(r"[А-Яа-яЁё]{2,}", plain):
                                         continue
-                                    verdict = await generator.assess_caption_only(tz.product, reel.caption)
+                                    verdict = await generator.assess_caption_only(target, reel.caption)
                                 quality = verdict.get("quality")
                                 log.info("references: %s views=%s likes=%s verdict=%s", reel.code, reel.views, reel.likes, verdict)
                                 if verdict.get("relevant") is not True or type(quality) not in (int, float) or not 6 <= quality <= 10:

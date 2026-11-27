@@ -39,6 +39,7 @@ class SearchQuery:
     followers: Range = field(default_factory=Range)
     views: Range = field(default_factory=Range)
     limit: int = 30
+    exclude: list[str] = field(default_factory=list)
 
 
 def human(n: int | float | None) -> str:
@@ -70,6 +71,9 @@ def parse_range(text: str) -> Range:
     return Range(low=nums[0])
 
 
+NEGATIVE = re.compile(r"(?:^|[\s,;])(?:(?:но\s+)?(?:без|исключая|исключить|кроме|не\s+надо|не\s+нужны|не)\s+|(?:исключения|исключить)\s*:\s*)", re.I)
+
+
 def parse_query(text: str, default_limit: int = 30) -> SearchQuery:
     q = SearchQuery(limit=default_limit)
     for raw in text.splitlines():
@@ -85,5 +89,9 @@ def parse_query(text: str, default_limit: int = 30) -> SearchQuery:
                     setattr(q, name, parse_range(m.group(2)))
                 break
         else:
-            q.terms += [t.strip() for t in re.split(r"[,;]", line) if t.strip()]
+            match = NEGATIVE.search(line)
+            positive = line[:match.start()] if match else line
+            q.terms += [t.strip() for t in re.split(r"[,;]", positive) if t.strip()]
+            if match:
+                q.exclude += [t.strip() for t in re.split(r"[,;]", line[match.end():]) if t.strip()]
     return q

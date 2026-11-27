@@ -51,6 +51,7 @@ class Profile:
     er: float = 0.0
     last_post: datetime | None = None
     views: list[int] = field(default_factory=list)
+    captions: list[str] = field(default_factory=list)
 
     @property
     def url(self) -> str:
@@ -187,6 +188,7 @@ class Instagram:
         clips = clips[:amount]
         views = [c.play_count or c.view_count or 0 for c in clips]
         views = [v for v in views if v > 0]
+        p.captions = [(getattr(c, "caption_text", "") or "")[:500] for c in clips]
         p.reels_count = len(clips)
         p.views = views
         if views:

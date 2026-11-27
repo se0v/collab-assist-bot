@@ -1,4 +1,9 @@
 import asyncio
+import copy
+import json
+from dataclasses import dataclass, field
+from html import escape
+from .tz.links import reel_codes
 import logging
 import re
 from datetime import datetime
@@ -124,6 +129,101 @@ async def on_document(message: Message):
         await message.answer(f"Добавил пример: <b>{product}</b> ({name})")
 
 
+@dataclass
+class ReferenceSession:
+    tz: TZ
+    excluded: set[str] = field(default_factory=set)
+    feedback: str = ""
+    message_id: int = 0
+    busy: bool = False
+
+
+reference_sessions: dict[tuple[int, int], ReferenceSession] = {}
+
+
+def reference_key(message: Message):
+    return (message.chat.id, message.from_user.id)
+
+
+async def send_reference_doc(message: Message, session: ReferenceSession):
+    data = await asyncio.to_thread(render, session.tz)
+    lines = [f"Референсы: {len(session.tz.references)}"]
+    lines += [f"{i}. {escape(url)}" for i, url in enumerate(session.tz.references, 1)]
+    lines.append("Ответьте на этот файл или используйте /refs для правок.")
+    caption = "\n".join(lines)
+    if len(caption) > 1000:
+        caption = f"Референсы: {len(session.tz.references)}. Номера соответствуют порядку в ТЗ. /refs — правки."
+    sent = await message.answer_document(BufferedInputFile(data, filename=make_filename(session.tz)), caption=caption)
+    session.message_id = sent.message_id
+
+
+@router.message(Command("refs"))
+async def cmd_refs(message: Message, command: CommandObject):
+    if is_allowed(message):
+        await refine_references(message, command.args or "")
+
+
+def is_reference_reply(message: Message):
+    session = reference_sessions.get(reference_key(message)) if message.from_user else None
+    return bool(session and message.reply_to_message and message.reply_to_message.message_id == session.message_id)
+
+
+@router.message(F.text, is_reference_reply)
+async def reply_refs(message: Message):
+    if is_allowed(message):
+        await refine_references(message, message.text or "")
+
+
+async def refine_references(message: Message, text: str):
+    session = reference_sessions.get(reference_key(message))
+    if not session or not text.strip():
+        await message.answer("Сначала создайте ТЗ. Пример: /refs удали второй и найди ещё три")
+        return
+    if session.busy:
+        await message.answer("Предыдущая правка ещё выполняется.")
+        return
+    session.busy = True
+    status = None
+    try:
+        status = await message.answer("Уточняю референсы..")
+        action = await generator._ask_twice(
+            'Разбери правку списка референсов. Верни JSON: {"remove": [номера с 1], "keep": null или [номера с 1], "add": число новых роликов, "criteria": "новые критерии поиска или пустая строка"}. Замена означает удаление и поиск такого же количества новых. Удаление само по себе не означает поиск. Не меняй текст ТЗ. Если запрос неясен, верни {"unclear": true}.',
+            json.dumps({"product": session.tz.product, "references": session.tz.references, "request": text}, ensure_ascii=False))
+        if action.get("unclear") or not all(k in action for k in ("remove", "keep", "add", "criteria")):
+            raise ValueError("unclear feedback")
+        old = session.tz.references
+        remove, keep, count, criteria = (action[k] for k in ("remove", "keep", "add", "criteria"))
+        for indices in (remove, keep if keep is not None else []):
+            if not isinstance(indices, list) or any(type(i) is not int or not 1 <= i <= len(old) for i in indices):
+                raise ValueError("invalid reference index")
+        if type(count) is not int or not 0 <= count <= 20 or not isinstance(criteria, str):
+            raise ValueError("invalid feedback")
+        updated = copy.deepcopy(session)
+        updated.tz.references = [url for i, url in enumerate(old, 1) if i not in remove and (keep is None or i in keep)]
+        updated.excluded.update(code for url in old for code in reel_codes(url))
+        if criteria.strip():
+            updated.feedback = (updated.feedback + "\n" + criteria.strip()).strip()[-4000:]
+        if count:
+            async def progress(t):
+                try:
+                    await status.edit_text(t)
+                except TelegramBadRequest:
+                    pass
+            refs = await find_references(web, generator, updated.tz, progress, config.ref_min_views, count, config.ref_tail, excluded_codes=updated.excluded, feedback=updated.feedback)
+            updated.tz.references.extend(refs.urls)
+            if len(refs.urls) < count:
+                await message.answer(f"Найдено новых: {len(refs.urls)} из {count}.")
+        updated.busy = False
+        await send_reference_doc(message, updated)
+        reference_sessions[reference_key(message)] = updated
+        await status.edit_text("Референсы обновлены. Текст ТЗ сохранён.")
+    except Exception:
+        log.exception("reference feedback failed")
+        await message.answer("Не удалось обработать правку. Уточните номера и действие. Предыдущий список сохранён.")
+    finally:
+        session.busy = False
+
+
 @router.message(F.text | F.caption)
 async def on_text(message: Message):
     if not is_allowed(message):
@@ -201,8 +301,11 @@ async def process_later(message: Message, uid: int):
             except Exception:
                 log.exception("references failed")
                 caption = "Референсы не добавились из-за ошибки, подробности в логе."
-        data = await asyncio.to_thread(render, tz)
-        await message.answer_document(BufferedInputFile(data, filename=make_filename(tz)), caption=caption or None)
+        session = ReferenceSession(tz)
+        await send_reference_doc(message, session)
+        reference_sessions[reference_key(message)] = session
+        if caption:
+            await message.answer(escape(caption))
         await status.delete()
     except NotAProduct:
         await status.edit_text("Не понял, для какого товара нужно ТЗ. Пример: <code>ТЗ по выпрямителю</code>")

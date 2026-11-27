@@ -25,6 +25,8 @@ async def main():
         BotCommand(command="help", description="Как оформить сообщение"),
         BotCommand(command="examples", description="База примеров ТЗ"),
         BotCommand(command="search", description="Поиск блогеров"),
+        BotCommand(command="refs", description="Редактировать референсы ТЗ"),
+        BotCommand(command="refine", description="Уточнить последний поиск"),
         BotCommand(command="id", description="Мой ID"),
     ])
     await bot.delete_webhook(drop_pending_updates=True)

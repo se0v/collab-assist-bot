@@ -70,6 +70,7 @@ def build_xlsx(profiles: list[Profile], query: SearchQuery) -> bytes:
     info = wb.create_sheet("Запрос")
     rows = [
         ("Ниша", ", ".join(query.terms)),
+        ("Исключения", ", ".join(query.exclude) or "нет"),
         ("Подписчики", str(query.followers)),
         ("Медиана просмотров", str(query.views)),
         ("Найдено", len(profiles)),
@@ -91,6 +92,8 @@ def build_top_message(profiles: list[Profile], query: SearchQuery, top: int = 10
         f"<b>Подписчики:</b> {query.followers}, <b>просмотры:</b> {query.views}\n"
         f"<b>Найдено:</b> {len(profiles)}\n"
     )
+    if query.exclude:
+        head += f"<b>Исключения:</b> {escape(', '.join(query.exclude))}\n"
     if not profiles:
         return head + "\nНикого не нашел. Попробуйте другие слова или мягче фильтры"
     lines = []

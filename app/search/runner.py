@@ -17,7 +17,7 @@ class SearchStopped(Exception):
         self.found = found
 
 
-async def run_search(ig: Instagram, q: SearchQuery, progress: Progress, max_checks: int = 80) -> list[Profile]:
+async def run_search(ig: Instagram, q: SearchQuery, progress: Progress, max_checks: int = 80, *, assess=None, skip_ids=None) -> list[Profile]:
     found: list[Profile] = []
     try:
         candidates: dict[str, tuple[str, str]] = {}
@@ -41,6 +41,7 @@ async def run_search(ig: Instagram, q: SearchQuery, progress: Progress, max_chec
                 await progress(f"Смотрю хештег #{tag}..")
                 add(await asyncio.to_thread(ig.tag_authors, tag), "#" + tag)
 
+        candidates = {pk: item for pk, item in candidates.items() if str(pk) not in (skip_ids or set())}
         total = min(len(candidates), max_checks)
         await progress(f"Авторов найдено: {len(candidates)}. Проверяю {total}..")
 
@@ -52,6 +53,11 @@ async def run_search(ig: Instagram, q: SearchQuery, progress: Progress, max_chec
                 p.source_tag = tag
                 await asyncio.to_thread(ig.fill_reels, p)
                 if p.median_views in q.views:
+                    if assess is not None:
+                        verdict = await assess(q.terms, p, exclude=q.exclude)
+                        log.info("search relevance @%s: %s", p.username, verdict)
+                        if verdict.get("relevant") is not True:
+                            continue
                     found.append(p)
             except BLOCKING_ERRORS:
                 raise
