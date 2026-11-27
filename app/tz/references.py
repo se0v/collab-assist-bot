@@ -152,6 +152,22 @@ async def find_references(
                             i = len(seen)
                             await progress(f"Проверяю {'кадры' if use_vision else 'описание'} рилса {i}/45..")
                             try:
+                                # Match only the exact product phrase in this Reel's own caption.
+                                if not reel.caption:
+                                    await session.read_caption(reel)
+                                product_words = re.findall(r"[^\W_]+", tz.product.lower(), flags=re.UNICODE)
+                                caption_words = re.findall(r"[^\W_]+", reel.caption.lower(), flags=re.UNICODE)
+                                phrase_found = (
+                                    len(product_words) >= 2
+                                    and any(
+                                        caption_words[i:i + len(product_words)] == product_words
+                                        or caption_words[i:i + len(product_words)] == list(reversed(product_words))
+                                        for i in range(len(caption_words) - len(product_words) + 1)
+                                    )
+                                )
+                                if not phrase_found:
+                                    log.info("references: %s отклонён — нет точной фразы %r в описании", reel.code, tz.product)
+                                    continue
                                 if use_vision:
                                     frames = await session.capture_frames(reel)
                                     if len(frames) != 3:
