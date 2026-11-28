@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field
 from html import escape
 from .tz.links import reel_codes
+from .tz.generate import clean_request
 import logging
 import re
 from datetime import datetime
@@ -136,6 +137,7 @@ class ReferenceSession:
     feedback: str = ""
     message_id: int = 0
     busy: bool = False
+    strict_search: bool | None = None
 
 
 reference_sessions: dict[tuple[int, int], ReferenceSession] = {}
@@ -229,7 +231,7 @@ async def refine_references(message: Message, text: str):
                     await status.edit_text(t)
                 except TelegramBadRequest:
                     pass
-            refs = await find_references(web, generator, updated.tz, progress, config.ref_min_views, count, config.ref_tail, excluded_codes=updated.excluded, feedback=updated.feedback)
+            refs = await find_references(web, generator, updated.tz, progress, config.ref_min_views, count, config.ref_tail, excluded_codes=updated.excluded, feedback=updated.feedback, strict_search=updated.strict_search)
             updated.tz.references.extend(refs.urls)
             if len(refs.urls) < count:
                 await message.answer(f"Найдено новых: {len(refs.urls)} из {count}.")
@@ -319,18 +321,21 @@ async def process_later(message: Message, uid: int):
     try:
         examples = store.pick(text, config.examples_per_request)
         tz = apply_defaults(await generator.generate(text, examples), config.default_brand)
+        product_request = re.split(r"[,;\n]", clean_request(text), maxsplit=1)[0]
+        strict_search = len(re.findall(r"[^\W_]+", product_request)) >= 2
         caption = ""
         if not tz.references and config.ref_search:
             try:
                 refs = await find_references(
                     web, generator, tz, progress, config.ref_min_views, config.ref_count, config.ref_tail,
+                    strict_search=strict_search,
                 )
                 tz.references = refs.urls
                 caption = refs.summary()
             except Exception:
                 log.exception("references failed")
                 caption = "Референсы не добавились из-за ошибки, подробности в логе."
-        session = ReferenceSession(tz)
+        session = ReferenceSession(tz, strict_search=strict_search)
         await send_reference_doc(message, session)
         reference_sessions[reference_key(message)] = session
         if caption:

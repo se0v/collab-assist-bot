@@ -104,25 +104,103 @@ def log_stats(reels: list[Reel], pool: list[Reel], min_views: int, topic: list[s
     log.info("references: слова темы: %s", ", ".join(topic))
 
 
+
 async def collect_candidates(session, tz: TZ, generator: Generator, progress):
-    plan = await generator.reference_plan(tz.product)
-    queries = list(dict.fromkeys([tz.product] + [q for q in plan.get("queries", []) if isinstance(q, str) and q.strip()]))[:7]
-    tags = [t for t in plan.get("tags", []) if isinstance(t, str) and re.fullmatch(r"[\w]+", t)][:2]
-    pages = [(q, f"{session.base}/explore/search/keyword/?q={urllib.parse.quote(q)}") for q in queries]
-    pages += [(f"#{t}", f"{session.base}/explore/tags/{urllib.parse.quote(t)}/") for t in tags]
-    log.info("references: точный план для %s: %s", tz.product, [q for q, _ in pages])
+    try:
+        plan = await generator.reference_plan(tz.product)
+    except Exception:
+        log.warning(
+            "references: не удалось составить план поиска",
+            exc_info=True
+        )
+        plan = {
+            "queries": tz.references_queries,
+            "tags": tz.references_tags
+        }
+
+    queries = []
+    used = set()
+
+    for q in [tz.product] + plan.get("queries", []):
+        if not isinstance(q, str) or not q.strip():
+            continue
+
+        q = q.strip()
+        key = q.lower()
+
+        if key not in used:
+            used.add(key)
+            queries.append(q)
+
+    queries = queries[:7]
+
+    tags = [
+        t for t in plan.get("tags", [])
+        if isinstance(t, str) and re.fullmatch(r"[\w]+", t)
+    ][:2]
+
+    pages = [
+        (q, f"{session.base}/explore/search/keyword/?q={urllib.parse.quote(q)}")
+        for q in queries
+    ]
+
+    pages += [
+        (f"#{t}", f"{session.base}/explore/tags/{urllib.parse.quote(t)}/")
+        for t in tags
+    ]
+
+    log.info(
+        "references: план для %s: %s",
+        tz.product,
+        [q for q, _ in pages]
+    )
+
     for title, url in pages:
         before = set(session.found)
         await progress(f"Ищу рилсы: {title}..")
         await session.collect(url, SCROLLS)
-        yield [r for code, r in session.found.items() if code not in before]
+        yield [
+            r for code, r in session.found.items()
+            if code not in before
+        ]
+
 
 
 async def find_references(
-    web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True, *, excluded_codes: set[str] | None = None, feedback: str = "",
+    web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True, *, excluded_codes: set[str] | None = None, feedback: str = "", strict_search: bool | None = None,
+) -> Refs:
+    if strict_search is None:
+        strict_search = len(re.findall(r"[^\W_]+", tz.product)) >= 2
+    excluded = set(excluded_codes or ())
+    result = await _find_references_pass(web, generator, tz, progress, min_views, count, tail, excluded_codes=excluded, feedback=feedback, strict_match=strict_search)
+    if strict_search and len(result.urls) < count:
+        from .links import reel_codes
+        excluded.update(code for url in result.urls for code in reel_codes(url))
+        await progress("Добираю референсы по смыслу..")
+        extra = await _find_references_pass(web, generator, tz, progress, min_views, count - len(result.urls), tail, excluded_codes=excluded, feedback=feedback, strict_match=False)
+        result.urls.extend(extra.urls)
+        if result.urls:
+            result.notes = [n for n in result.notes + extra.notes if not n.startswith("Нет роликов")]
+    return result
+
+
+async def _find_references_pass(
+    web: WebReels, generator: Generator, tz: TZ, progress, min_views: int, count: int, tail: bool = True, *, excluded_codes: set[str] | None = None, feedback: str = "", strict_match: bool = False,
 ) -> Refs:
     refs = Refs()
     approved = []
+    product_words = re.findall(
+        r"[^\W_]+",
+        tz.product.lower(),
+        flags=re.UNICODE
+    )
+
+
+    log.info(
+        "references: товар=%r, алгоритм=%s",
+        tz.product,
+        "strict" if strict_match else "normal"
+    )
     target = tz.product + ("\nДополнительные критерии отбора: " + feedback if feedback else "")
     excluded_codes = excluded_codes or set()
     use_vision = os.getenv("REF_USE_VISION", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -153,21 +231,33 @@ async def find_references(
                             await progress(f"Проверяю {'кадры' if use_vision else 'описание'} рилса {i}/45..")
                             try:
                                 # Match only the exact product phrase in this Reel's own caption.
-                                if not reel.caption:
-                                    await session.read_caption(reel)
-                                product_words = re.findall(r"[^\W_]+", tz.product.lower(), flags=re.UNICODE)
-                                caption_words = re.findall(r"[^\W_]+", reel.caption.lower(), flags=re.UNICODE)
-                                phrase_found = (
-                                    len(product_words) >= 2
-                                    and any(
+                                
+                                if strict_match:
+                                    if not reel.caption:
+                                        await session.read_caption(reel)
+
+                                    caption_words = re.findall(
+                                        r"[^\W_]+",
+                                        reel.caption.lower(),
+                                        flags=re.UNICODE
+                                    )
+
+                                    phrase_found = any(
                                         caption_words[i:i + len(product_words)] == product_words
                                         or caption_words[i:i + len(product_words)] == list(reversed(product_words))
-                                        for i in range(len(caption_words) - len(product_words) + 1)
+                                        for i in range(
+                                            len(caption_words) - len(product_words) + 1
+                                        )
                                     )
-                                )
-                                if not phrase_found:
-                                    log.info("references: %s отклонён — нет точной фразы %r в описании", reel.code, tz.product)
-                                    continue
+
+                                    if not phrase_found:
+                                        log.info(
+                                            "references: %s отклонён — нет точной фразы %r в описании",
+                                            reel.code,
+                                            tz.product
+                                        )
+                                        continue
+
                                 if use_vision:
                                     frames = await session.capture_frames(reel)
                                     if len(frames) != 3:
