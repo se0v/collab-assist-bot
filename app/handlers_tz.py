@@ -186,9 +186,29 @@ async def refine_references(message: Message, text: str):
     status = None
     try:
         status = await message.answer("Уточняю референсы..")
-        action = await generator._ask_twice(
-            'Разбери правку списка референсов. Верни JSON: {"remove": [номера с 1], "keep": null или [номера с 1], "add": число новых роликов, "criteria": "новые критерии поиска или пустая строка"}. Замена означает удаление и поиск такого же количества новых. Удаление само по себе не означает поиск. Не меняй текст ТЗ. Если запрос неясен, верни {"unclear": true}.',
-            json.dumps({"product": session.tz.product, "references": session.tz.references, "request": text}, ensure_ascii=False))
+        more_request = re.fullmatch(
+            r"(?:еще|ещё)(?:\s+(\d+))?",
+            text.strip(),
+            re.IGNORECASE
+        )
+
+        if more_request:
+            count = (
+                int(more_request.group(1))
+                if more_request.group(1)
+                else config.ref_count
+            )
+
+            action = {
+                "remove": [],
+                "keep": None,
+                "add": count,
+                "criteria": ""
+            }
+        else:
+            action = await generator._ask_twice(
+                'Разбери правку списка референсов. Верни JSON: {"remove": [номера с 1], "keep": null или [номера с 1], "add": число новых роликов, "criteria": "новые критерии поиска или пустая строка"}. Замена означает удаление и поиск такого же количества новых. Удаление само по себе не означает поиск. Не меняй текст ТЗ. Если запрос неясен, верни {"unclear": true}.',
+                json.dumps({"product": session.tz.product, "references": session.tz.references, "request": text}, ensure_ascii=False))
         if action.get("unclear") or not all(k in action for k in ("remove", "keep", "add", "criteria")):
             raise ValueError("unclear feedback")
         old = session.tz.references
@@ -224,12 +244,21 @@ async def refine_references(message: Message, text: str):
         session.busy = False
 
 
+
 @router.message(F.text | F.caption)
 async def on_text(message: Message):
     if not is_allowed(message):
         return
     text = (message.text or message.caption or "").strip()
     if not text or text.startswith("/"):
+        return
+
+    if re.fullmatch(
+        r"(?:еще|ещё)(?:\s+(\d+))?",
+        text,
+        re.IGNORECASE
+    ):
+        await refine_references(message, text)
         return
 
     uid = message.from_user.id
